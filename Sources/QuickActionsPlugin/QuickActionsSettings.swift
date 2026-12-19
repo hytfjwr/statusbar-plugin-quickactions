@@ -56,14 +56,14 @@ final class QuickActionsSettings: WidgetConfigProvider {
         (path as NSString).expandingTildeInPath
     }
 
-    /// Copies the actions out of the old in-bundle file the first time the new file is needed.
-    /// The old file is left alone; the next plugin update removes it with the bundle.
+    /// Moves the old in-bundle file to the new location the first time the new file is needed.
+    /// The move is exclusive: a file already at the destination (e.g. created by a dotfiles sync
+    /// in the meantime) is kept, and the old file is then left alone.
     static func migrateLegacyFile(from legacy: URL, to destination: URL) {
-        let fm = FileManager.default
-        guard !fm.fileExists(atPath: destination.path),
-            let data = try? Data(contentsOf: legacy)
-        else { return }
-        try? writeAtomically(data, to: destination)
+        guard renamex_np(legacy.path, destination.path, UInt32(RENAME_EXCL)) == 0 else { return }
+        // The commands in the file are private, as with files this plugin writes itself.
+        // NOFOLLOW: if the old file was a symlink, leave the file it points to alone.
+        fchmodat(AT_FDCWD, destination.path, 0o600, AT_SYMLINK_NOFOLLOW)
     }
 
     /// Writes a 0600 temp file next to the target and renames it into place, so a reader never
@@ -71,6 +71,10 @@ final class QuickActionsSettings: WidgetConfigProvider {
     static func writeAtomically(_ data: Data, to url: URL) throws {
         // Write through a symlink (e.g. a dotfiles checkout) instead of replacing it.
         let target = url.resolvingSymlinksInPath()
+        if isSymlink(target) {
+            try createThroughDanglingLink(data, link: target)
+            return
+        }
         let dir = target.deletingLastPathComponent()
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         let tmp = dir.appendingPathComponent(".\(target.lastPathComponent).\(UUID().uuidString).tmp")
@@ -89,6 +93,37 @@ final class QuickActionsSettings: WidgetConfigProvider {
         }
     }
 
+    /// `resolvingSymlinksInPath()` leaves a link to a missing file unresolved, and renaming onto
+    /// it would replace the link. Such a link is followed by hand and its target created, but
+    /// only inside a directory that already exists.
+    private static func createThroughDanglingLink(_ data: Data, link: URL) throws {
+        var target = link
+        for _ in 0 ..< 32 where isSymlink(target) {
+            let destination = try FileManager.default.destinationOfSymbolicLink(atPath: target.path)
+            target = URL(fileURLWithPath: destination, relativeTo: target.deletingLastPathComponent()).absoluteURL
+        }
+        guard !isSymlink(target) else { throw POSIXError(.ELOOP) }
+        var isDirectory: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: target.deletingLastPathComponent().path, isDirectory: &isDirectory),
+            isDirectory.boolValue
+        else { throw QuickActionsSettingsError.linkTargetDirectoryMissing(link: link.path, target: target.path) }
+        let fd = open(target.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0o600)
+        guard fd >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        do {
+            try handle.write(contentsOf: data)
+            try handle.close()
+        } catch {
+            unlink(target.path)
+            throw error
+        }
+    }
+
+    private static func isSymlink(_ url: URL) -> Bool {
+        var info = stat()
+        return lstat(url.path, &info) == 0 && (info.st_mode & S_IFMT) == S_IFLNK
+    }
+
     // MARK: - JSON I/O
 
     func loadActions() {
@@ -104,29 +139,41 @@ final class QuickActionsSettings: WidgetConfigProvider {
         actions = config?.actions ?? []
     }
 
-    private func saveActions() {
-        let url = URL(fileURLWithPath: resolvedConfigPath)
+    /// Saves `newActions` and only then makes them the current list, so the list on screen
+    /// never shows an edit that is not on disk.
+    private func save(_ newActions: [QuickAction]) throws {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        guard let data = try? encoder.encode(QuickActionsConfig(actions: actions)) else { return }
-        try? Self.writeAtomically(data, to: url)
+        let data = try encoder.encode(QuickActionsConfig(actions: newActions))
+        try Self.writeAtomically(data, to: URL(fileURLWithPath: resolvedConfigPath))
+        actions = newActions
     }
 
     // MARK: - CRUD
 
-    func addAction(_ action: QuickAction) {
-        actions.append(action)
-        saveActions()
+    func addAction(_ action: QuickAction) throws {
+        try save(actions + [action])
     }
 
-    func updateAction(_ action: QuickAction) {
+    func updateAction(_ action: QuickAction) throws {
         guard let idx = actions.firstIndex(where: { $0.id == action.id }) else { return }
-        actions[idx] = action
-        saveActions()
+        var updated = actions
+        updated[idx] = action
+        try save(updated)
     }
 
-    func deleteAction(id: UUID) {
-        actions.removeAll { $0.id == id }
-        saveActions()
+    func deleteAction(id: UUID) throws {
+        try save(actions.filter { $0.id != id })
+    }
+}
+
+enum QuickActionsSettingsError: LocalizedError {
+    case linkTargetDirectoryMissing(link: String, target: String)
+
+    var errorDescription: String? {
+        switch self {
+        case .linkTargetDirectoryMissing(let link, let target):
+            "\(link) is a link to \(target), whose folder does not exist."
+        }
     }
 }

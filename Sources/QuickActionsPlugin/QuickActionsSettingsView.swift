@@ -6,6 +6,7 @@ public struct QuickActionsSettingsView: View {
     @State private var editingAction: QuickAction?
     @State private var isAdding = false
     @State private var needsReload = false
+    @State private var saveError: String?
 
     public var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -42,8 +43,7 @@ public struct QuickActionsSettingsView: View {
                             Button("Edit") { editingAction = action }
                                 .buttonStyle(.borderless)
                             Button("Delete") {
-                                settings.deleteAction(id: action.id)
-                                needsReload = true
+                                persist { try settings.deleteAction(id: action.id) }
                             }
                             .buttonStyle(.borderless)
                             .foregroundStyle(.red)
@@ -54,7 +54,12 @@ public struct QuickActionsSettingsView: View {
                 }
             }
 
-            if needsReload {
+            if let saveError {
+                Text("Could not save: \(saveError)")
+                    .font(.caption)
+                    .foregroundStyle(.red)
+                    .padding(.top, 4)
+            } else if needsReload {
                 HStack {
                     Text("Changes saved.")
                         .font(.caption)
@@ -73,15 +78,24 @@ public struct QuickActionsSettingsView: View {
         }
         .sheet(isPresented: $isAdding) {
             ActionEditSheet(mode: .add) { action in
-                settings.addAction(action)
-                needsReload = true
+                persist { try settings.addAction(action) }
             }
         }
         .sheet(item: $editingAction) { action in
             ActionEditSheet(mode: .edit(action)) { updated in
-                settings.updateAction(updated)
-                needsReload = true
+                persist { try settings.updateAction(updated) }
             }
+        }
+    }
+
+    /// "Changes saved" only after the file is written; otherwise the error stays on screen.
+    private func persist(_ change: () throws -> Void) {
+        do {
+            try change()
+            saveError = nil
+            needsReload = true
+        } catch {
+            saveError = error.localizedDescription
         }
     }
 }
